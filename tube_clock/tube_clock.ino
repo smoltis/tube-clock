@@ -49,6 +49,8 @@ const uint8_t BUTTON_DEBOUNCE_MS = 25;
 const uint16_t BUTTON_LONG_PRESS_MS = 600;
 const uint16_t BUTTON_REPEAT_START_MS = 350;
 const uint16_t BUTTON_REPEAT_INTERVAL_MS = 120;
+const int MIN_YEAR = 2000;
+const int MAX_YEAR = 2099;
 
 //************EEPROM**************//
 uEEPROMLib eeprom(EEPROM_ADDR);
@@ -116,6 +118,8 @@ AceButton buttonDn(SW_PIN[DOWN], DFT_RELEASE_STATE, DOWN);
 AceButton* BTN[] = { &buttonSet, &buttonUp, &buttonDn };
 // Forward reference to prevent Arduino compiler becoming confused.
 void handleButtonEvent(AceButton*, uint8_t, uint8_t);
+uint8_t daysInMonth(int year, int month);
+void clampDayToMonth();
 
 //************RTC_DS3231**************//
 RTC_DS3231 rtc;
@@ -134,6 +138,7 @@ bool dotFlag = false;
 bool hourlySpeak = true;
 bool isAlarm1_active = false;
 bool isAlarm1_enabled = false;
+bool alarm1TriggeredThisMinute = false;
 
 const uint16_t ALARM_MELODY_FREQ[] = {
   523, 659, 784, 1047,
@@ -321,8 +326,27 @@ void tickTimer(){
 }
 
 void playSound(){
-  if (hourlySpeak and minupg == 0 and secupg == 0 and hourupg >= 7 and hourupg < 21){
+  static int lastSpokenYear = -1;
+  static int lastSpokenMonth = -1;
+  static int lastSpokenDay = -1;
+  static int lastSpokenHour = -1;
+
+  if (
+    hourlySpeak and
+    minupg == 0 and
+    secupg == 0 and
+    hourupg >= 7 and
+    hourupg < 21 and
+    (yearupg != lastSpokenYear ||
+     monthupg != lastSpokenMonth ||
+     dayupg != lastSpokenDay ||
+     hourupg != lastSpokenHour)
+  ){
     mp3.playTrack(1); // add one becaue it's zero based
+    lastSpokenYear = yearupg;
+    lastSpokenMonth = monthupg;
+    lastSpokenDay = dayupg;
+    lastSpokenHour = hourupg;
     // TODO: get number of tracks in th ecurrent folder and pick the number next to currtrack
   }
 }
@@ -481,6 +505,23 @@ void blinkLed(uint16_t num=0, CRGB color=CRGB::OrangeRed){
   }
   FastLED.show();
 }
+
+void showRtcMissingAnimation(){
+  uint8_t digit = 0;
+  uint8_t hue = 0;
+  const uint8_t hueStep = 256 / TIME_DIGIT_COUNT;
+
+  while (true){
+    lc.clearDisplay(0);
+    lc.setDigit(0, digit, 8, false);
+    fill_rainbow(leds, NUM_LEDS, hue, 256 / NUM_LEDS);
+    FastLED.show();
+    delay(1000);
+
+    digit = (digit + 1) % TIME_DIGIT_COUNT;
+    hue += hueStep;
+  }
+}
 /////////////////////////////////////MENU/////////////////////////////////////
 
 void menuControl(){  
@@ -546,18 +587,48 @@ void DisplaySetYear()
   switch (btnCtrl)
   {
   case UP:
-    yearupg = (yearupg == 99 ? 0 : yearupg+1);
+    yearupg = (yearupg >= MAX_YEAR ? MIN_YEAR : yearupg+1);
     break;
   case DOWN:
-    yearupg = (yearupg == 0 ? 99 : yearupg-1);
+    yearupg = (yearupg <= MIN_YEAR ? MAX_YEAR : yearupg-1);
     break;
   default:
     break;
   }
+  clampDayToMonth();
   btnCtrl = NONE;
   printDate();
   blinkLed(2);
   idleMenuTimeout();
+}
+
+uint8_t daysInMonth(int year, int month)
+{
+  switch (month)
+  {
+  case 2:
+    return ((year % 4 == 0 && year % 100 != 0) || year % 400 == 0) ? 29 : 28;
+  case 4:
+  case 6:
+  case 9:
+  case 11:
+    return 30;
+  default:
+    return 31;
+  }
+}
+
+void clampDayToMonth()
+{
+  uint8_t maxDay = daysInMonth(yearupg, monthupg);
+  if (dayupg < 1)
+  {
+    dayupg = 1;
+  }
+  if (dayupg > maxDay)
+  {
+    dayupg = maxDay;
+  }
 }
 
 void DisplaySetMonth()
@@ -574,6 +645,7 @@ void DisplaySetMonth()
   default:
     break;
   }
+  clampDayToMonth();
   btnCtrl = NONE;
   printDate();
   blinkLed(1);
@@ -583,13 +655,19 @@ void DisplaySetMonth()
 void DisplaySetDay()
 {
 // Setting the day
+  uint8_t maxDay = daysInMonth(yearupg, monthupg);
+  if (dayupg > maxDay)
+  {
+    dayupg = maxDay;
+  }
+
   switch (btnCtrl)
   {
   case UP:
-    dayupg = (monthupg == 31 ? 1 : dayupg+1);
+    dayupg = (dayupg >= maxDay ? 1 : dayupg+1);
     break;
   case DOWN:
-    dayupg = (dayupg == 1 ? 31 : dayupg-1);
+    dayupg = (dayupg <= 1 ? maxDay : dayupg-1);
     break;
   default:
     break;
@@ -1031,22 +1109,21 @@ void playerControl()
 
 void checkAlarm1()
 {
-  if (!isAlarm1_enabled){
+  if (minupg != alarm1_m || hourupg != alarm1_h) {
+    alarm1TriggeredThisMinute = false;
+    stopAlarm1();
     return;
   }
-    if (minupg == alarm1_m and hourupg == alarm1_h){
-      if (isAlarm1_active)
-        return;
-      else {
-        isAlarm1_active = true;
-        selectNextSong(); // add one becaue it's zero based
-        startAlarmMelody();
-      }
-      // TODO: get number of tracks in th ecurrent folder and pick the number next to currtrack
-    } 
-    else {
-      stopAlarm1();
-    }  
+
+  if (!isAlarm1_enabled || alarm1TriggeredThisMinute) {
+    return;
+  }
+
+  alarm1TriggeredThisMinute = true;
+  isAlarm1_active = true;
+  selectNextSong(); // add one becaue it's zero based
+  startAlarmMelody();
+  // TODO: get number of tracks in th ecurrent folder and pick the number next to currtrack
 }
 
 void stopAlarm1(){
@@ -1059,25 +1136,21 @@ void stopAlarm1(){
 }
 
 void readAlarm1NVRam(){
-  eeprom.eeprom_read(0, &alarm1_h);
-  
-  if (alarm1_h < 0 or alarm1_h > 23){
-    alarm1_h = 12;
-  }
+  uint8_t storedHour = 0xFF;
+  uint8_t storedMinute = 0xFF;
+  uint8_t tmp_b = 0;
+  bool hourRead = eeprom.eeprom_read(0, &storedHour, sizeof(storedHour));
+  bool minuteRead = eeprom.eeprom_read(1, &storedMinute, sizeof(storedMinute));
+  bool enabledRead = eeprom.eeprom_read(2, &tmp_b, sizeof(tmp_b));
 
-  eeprom.eeprom_read(1, &alarm1_m);
-
-  if (alarm1_m <0 or alarm1_m > 59){
-    alarm1_m = 0;
-  }
-  uint8_t tmp_b;
-  eeprom.eeprom_read(2, &tmp_b);
-  isAlarm1_enabled = (bool)tmp_b;
+  alarm1_h = (hourRead && storedHour <= 23) ? storedHour : 12;
+  alarm1_m = (minuteRead && storedMinute <= 59) ? storedMinute : 0;
+  isAlarm1_enabled = enabledRead && tmp_b == 1;
 }
 
 void saveAlarm1NVRam(){
   if (alarm1_h >=0 and alarm1_h <= 23){
-    if (!eeprom.eeprom_write(0, alarm1_h)) {
+    if (!eeprom.eeprom_write(0, (uint8_t)alarm1_h)) {
       Serial.println("Failed to store Alarm H");
     } else {
       Serial.println("Alarm H correctly stored");
@@ -1085,7 +1158,7 @@ void saveAlarm1NVRam(){
   }
   
   if (alarm1_m >=0 and alarm1_m <= 59){
-    if (!eeprom.eeprom_write(1, alarm1_m)) {
+    if (!eeprom.eeprom_write(1, (uint8_t)alarm1_m)) {
       Serial.println("Failed to store Alarm M");
     } else {
       Serial.println("Alarm M correctly stored");
@@ -1125,22 +1198,7 @@ void setup() {
   Wire.begin();
   delay(3000); // wait for console opening
 
-  if (! rtc.begin()) {
-    Serial.println("No RTC found");
-    while (1);
-  }
-  
-  if (rtc.lostPower()) {
-    // following line sets the RTC to the date & time this sketch was compiled
-    rtc.adjust(DateTime(F(__DATE__), F(__TIME__)));
-    // This line sets the RTC with an explicit date & time, for example to set
-    // January 21, 2014 at 3am you would call:
-    // rtc.adjust(DateTime(2020, 2, 26, 21, 0, 0));
-  }
-
-  readAlarm1NVRam();
-  
-  // wake up MAX72XX from power saving mode
+  // Wake up MAX72XX before checking peripherals that may prevent startup.
   lc.shutdown(0,false);
   /* Set the brightness to a brightest value 15, darkest is 0 */
   lc.setIntensity(0,15);
@@ -1152,6 +1210,21 @@ void setup() {
   FastLED.addLeds<LED_TYPE,DATA_PIN,COLOR_ORDER>(leds, NUM_LEDS)
         .setCorrection( TypicalLEDStrip );
   FastLED.setMaxPowerInVoltsAndMilliamps( 5, MAX_POWER_MILLIAMPS);
+
+  if (! rtc.begin()) {
+    Serial.println("No RTC found");
+    showRtcMissingAnimation();
+  }
+  
+  if (rtc.lostPower()) {
+    // following line sets the RTC to the date & time this sketch was compiled
+    rtc.adjust(DateTime(F(__DATE__), F(__TIME__)));
+    // This line sets the RTC with an explicit date & time, for example to set
+    // January 21, 2014 at 3am you would call:
+    // rtc.adjust(DateTime(2020, 2, 26, 21, 0, 0));
+  }
+
+  readAlarm1NVRam();
 
   // initialize global libraries
   mp3.begin();
